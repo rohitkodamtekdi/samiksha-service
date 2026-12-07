@@ -25,6 +25,20 @@ const assessmentsHelper = require(MODULES_BASE_PATH + '/assessments/helper');
 const solutionsUtils = require("../../generics/helpers/solutionsUtils");
 const moment = require('moment-timezone'); 
 const organizationExtensionQueries = require(DB_QUERY_BASE_PATH + '/organizationExtension');
+// Fields solutions/list returns when no projection is passed
+const LIST_DEFAULT_PROJECTION = [
+  'description',
+  'externalId',
+  'name',
+  'entityType',
+  'type',
+  'subType',
+  'isReusable',
+  'minNoOfSubmissionsRequired',
+  'allowMultipleAssessemts',
+];
+// Forms and Surveys: a form made for projects (referenceFrom project) or a standalone observation form
+const FORM_TEMPLATE_TYPE = { PROJECT: 'project', STANDALONE: 'standalone' };
 
 
 /**
@@ -3764,17 +3778,21 @@ module.exports = class SolutionsHelper {
             projection1[projectedData] = 1;
           });
         } else {
-          projection1 = {
-            description: 1,
-            externalId: 1,
-            name: 1,
-            entityType: 1,
-            type: 1,
-            subType: 1,
-            isReusable: 1,
-            minNoOfSubmissionsRequired: 1,
-            allowMultipleAssessemts: 1
-          };
+          // Same fields now kept in LIST_DEFAULT_PROJECTION (Forms and Surveys list adds to it)
+          // projection1 = {
+          //   description: 1,
+          //   externalId: 1,
+          //   name: 1,
+          //   entityType: 1,
+          //   type: 1,
+          //   subType: 1,
+          //   isReusable: 1,
+          //   minNoOfSubmissionsRequired: 1,
+          //   allowMultipleAssessemts: 1
+          // };
+          LIST_DEFAULT_PROJECTION.forEach((field) => {
+            projection1[field] = 1;
+          });
         }
 
         let facetQuery = {};
@@ -4569,7 +4587,204 @@ module.exports = class SolutionsHelper {
       }
     });
   }
+
+  /**
+   * Forms and Surveys (admin): fields solutions/list returns with withFormInfo=true (the default ones plus these).
+   * @method
+   * @name formListProjection
+   * @returns {Array} projected fields
+   */
+  static formListProjection() {
+    return [...LIST_DEFAULT_PROJECTION, 'status', 'referenceFrom', 'createdAt', 'updatedAt'];
+  }
+
+  /**
+   * Forms and Surveys (admin): adds templateType (project | standalone) and childCount (child solutions) to solutions.
+   * @method
+   * @name addFormInfo
+   * @param {Array} solutions - solutions with _id and referenceFrom.
+   * @returns {Array} the same solutions with templateType and childCount
+   */
+  static async addFormInfo(solutions) {
+    if (!solutions.length) return solutions;
+    const childCounts = await database.models.solutions.collection
+      .aggregate([
+        { $match: { parentSolutionId: { $in: solutions.map((solution) => solution._id) } } },
+        { $group: { _id: '$parentSolutionId', count: { $sum: 1 } } },
+      ])
+      .toArray();
+    const childCountById = {};
+    for (const row of childCounts) childCountById[String(row._id)] = row.count;
+
+    return solutions.map((solution) => ({
+      ...solution,
+      childCount: childCountById[String(solution._id)] || 0,
+      templateType: _formTemplateType(solution),
+    }));
+  }
+
+  /**
+   * Forms and Surveys (admin): a form with its criteria (theme order) and questions (evidence order).
+   * @method
+   * @name formDetails
+   * @param {String} solutionId - template solution id.
+   * @returns {Object} { solution, criteria }
+   */
+  static async formDetails(solutionId) {
+    if (!gen.utils.isValidMongoId(String(solutionId))) {
+      throw { status: httpStatusCode.bad_request.status, message: messageConstants.apiResponses.INVALID_SOLUTIONID };
+    }
+    const solution = await database.models.solutions.collection.findOne({ _id: new ObjectId(String(solutionId)) });
+    if (!solution) {
+      throw { status: httpStatusCode.not_found.status, message: messageConstants.apiResponses.SOLUTION_NOT_FOUND };
+    }
+
+    const criteriaIds = _formCriteriaIds(solution.themes || []);
+    const criteriaList = await database.models.criteria.collection.find({ _id: { $in: criteriaIds } }).toArray();
+    const order = criteriaIds.map(String);
+    criteriaList.sort((a, b) => order.indexOf(String(a._id)) - order.indexOf(String(b._id)));
+
+    const questionIdsByCriteria = {};
+    const sectionCodeByQuestionId = {};
+    const allQuestionIds = [];
+    for (const criteria of criteriaList) {
+      const ids = [];
+      for (const evidence of criteria.evidences || []) {
+        for (const section of evidence.sections || []) {
+          for (const questionId of section.questions || []) {
+            if (!gen.utils.isValidMongoId(String(questionId))) continue;
+            ids.push(new ObjectId(String(questionId)));
+            sectionCodeByQuestionId[String(questionId)] = section.code;
+          }
+        }
+      }
+      questionIdsByCriteria[String(criteria._id)] = ids.map(String);
+      allQuestionIds.push(...ids);
+    }
+
+    const questions = await database.models.questions.collection.find({ _id: { $in: allQuestionIds } }).toArray();
+    const questionById = {};
+    const questionByExternalId = {};
+    for (const question of questions) {
+      questionById[String(question._id)] = question;
+      if (question.externalId) questionByExternalId[question.externalId] = question;
+    }
+
+    const criteria = criteriaList.map((criteriaDoc) => ({
+      _id: criteriaDoc._id,
+      questions: (questionIdsByCriteria[String(criteriaDoc._id)] || [])
+        .map((id) => questionById[id])
+        .filter(Boolean)
+        .map((question) => ({
+          _id: question._id,
+          externalId: question.externalId,
+          questionText: (question.question || [])[0] || '',
+          questionTextSecondary: (question.question || [])[1] || '',
+          responseType: question.responseType,
+          sectionCode: sectionCodeByQuestionId[String(question._id)] || null,
+          options: question.options || [],
+          removedOptionValues: question.removedOptionValues || [],
+          page: question.page,
+          sectionHeader: question.sectionHeader || null,
+          hint: question.hint || null,
+          validation: question.validation,
+          visibleIfResolved: _formVisibleIf(question, questionByExternalId, questionById),
+        })),
+    }));
+
+    return {
+      solution: {
+        _id: solution._id,
+        name: solution.name,
+        externalId: solution.externalId,
+        status: solution.status,
+        templateType: _formTemplateType(solution),
+        // Tab names by section code, e.g. { S1: 'Basic Info' }
+        sections: solution.sections || {},
+      },
+      criteria,
+    };
+  }
+
+  /**
+   * Forms and Surveys (admin): what a change to this form reaches.
+   * @method
+   * @name formImpact
+   * @param {String} solutionId - template solution id.
+   * @returns {Object} { childSolutions, observations, inProgressSubmissions, completedSubmissions }
+   */
+  static async formImpact(solutionId) {
+    if (!gen.utils.isValidMongoId(String(solutionId))) {
+      throw { status: httpStatusCode.bad_request.status, message: messageConstants.apiResponses.INVALID_SOLUTIONID };
+    }
+    const templateId = new ObjectId(String(solutionId));
+    const children = await database.models.solutions.collection
+      .find({ parentSolutionId: templateId }, { projection: { _id: 1 } })
+      .toArray();
+    const solutionIds = [templateId, ...children.map((child) => child._id)];
+
+    const submissions = database.models.observationSubmissions.collection;
+    const [observations, inProgressSubmissions, completedSubmissions] = await Promise.all([
+      database.models.observations.collection.countDocuments({
+        solutionId: { $in: solutionIds },
+        status: { $ne: messageConstants.common.INACTIVE_STATUS },
+      }),
+      submissions.countDocuments({
+        solutionId: { $in: solutionIds },
+        status: messageConstants.common.SUBMISSION_STATUS_STARTED,
+      }),
+      submissions.countDocuments({
+        solutionId: { $in: solutionIds },
+        status: messageConstants.common.SUBMISSION_STATUS_COMPLETED,
+      }),
+    ]);
+
+    return { childSolutions: children.length, observations, inProgressSubmissions, completedSubmissions };
+  }
 };
+
+function _formTemplateType(solution) {
+  return solution.referenceFrom === messageConstants.common.PROJECT
+    ? FORM_TEMPLATE_TYPE.PROJECT
+    : FORM_TEMPLATE_TYPE.STANDALONE;
+}
+
+/** criteriaIds from solution.themes, any depth, in theme order */
+function _formCriteriaIds(themes) {
+  const ids = [];
+  const walk = (nodes) => {
+    for (const node of nodes) {
+      for (const criteria of node.criteria || []) {
+        if (criteria.criteriaId && gen.utils.isValidMongoId(String(criteria.criteriaId))) {
+          ids.push(new ObjectId(String(criteria.criteriaId)));
+        }
+      }
+      if (node.children) walk(node.children);
+    }
+  };
+  walk(themes);
+  return ids;
+}
+
+/** visibleIf with the parent question's text, for display */
+function _formVisibleIf(question, questionByExternalId, questionById) {
+  const conditions = Array.isArray(question.visibleIf)
+    ? question.visibleIf
+    : question.visibleIf && question.visibleIf._id
+    ? [question.visibleIf]
+    : [];
+  if (!conditions.length) return null;
+
+  return conditions.map((condition) => {
+    const parent = questionByExternalId[condition._id] || questionById[String(condition._id)] || null;
+    return {
+      parentExternalId: parent ? parent.externalId : condition._id,
+      operator: condition.operator || '===',
+      value: condition.value,
+      parentQuestionText: parent ? (parent.question || [])[0] : condition._id,
+    };
+  });
+}
 
 /**
  * Generate sharing Link.

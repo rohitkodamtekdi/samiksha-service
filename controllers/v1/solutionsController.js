@@ -1859,6 +1859,8 @@ module.exports = class Solutions extends Abstract {
     * }
     * @apiHeader {String} X-authenticated-user-token Authenticity token
     * @apiSampleRequest /samiksha/v1/solutions/list
+    * @apiParam {String} withFormInfo Optional, "true" adds status, createdAt, updatedAt, referenceFrom,
+    * templateType (project | standalone) and childCount (child solutions) to each solution.
     * @apiUse successBody
     * @apiUse errorBody
     * @apiParamExample {json} Response:
@@ -1935,6 +1937,8 @@ module.exports = class Solutions extends Abstract {
     return new Promise(async (resolve, reject) => {
       try {
         let tenantData = req.userDetails.tenantAndOrgInfo;
+        // withFormInfo=true (Forms and Surveys admin list): also status, dates, project vs standalone and copy count
+        const withFormInfo = req.query.withFormInfo === 'true';
         let solutionData = await solutionsHelper.list(
           req.query.type,
           req.query.subType ? req.query.subType : '',
@@ -1942,9 +1946,12 @@ module.exports = class Solutions extends Abstract {
           req.pageNo,
           req.pageSize,
           req.searchText,
-          undefined,
+          withFormInfo ? solutionsHelper.formListProjection() : undefined,
           tenantData
         );
+        if (withFormInfo && solutionData.success && solutionData.data) {
+          solutionData.data.data = await solutionsHelper.addFormInfo(solutionData.data.data || []);
+        }
 
         solutionData['result'] = solutionData.data;
 
@@ -2478,6 +2485,54 @@ module.exports = class Solutions extends Abstract {
         );
 
         return resolve(solutionUpdated);
+      } catch (error) {
+        return reject({
+          status: error.status || httpStatusCode.internal_server_error.status,
+          message: error.message || httpStatusCode.internal_server_error.message,
+          errorObject: error,
+        });
+      }
+    });
+  }
+
+  /**
+   * @api {get} /survey/v1/solutions/formDetails/:solutionId Forms and Surveys form details
+   * @apiVersion 1.0.0
+   * @apiGroup Solutions
+   * @apiHeader {String} internal-access-token Internal access token
+   * @apiParamExample {json} Response:
+   * { "message": "Form fetched successfully", "status": 200,
+   *   "result": { "solution": { "_id", "name", "templateType", "sections" }, "criteria": [{ "_id", "questions": [] }] } }
+   */
+  async formDetails(req) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const result = await solutionsHelper.formDetails(req.params._id);
+        return resolve({ message: messageConstants.apiResponses.FORM_FETCHED, result });
+      } catch (error) {
+        return reject({
+          status: error.status || httpStatusCode.internal_server_error.status,
+          message: error.message || httpStatusCode.internal_server_error.message,
+          errorObject: error,
+        });
+      }
+    });
+  }
+
+  /**
+   * @api {get} /survey/v1/solutions/formImpact/:solutionId Forms and Surveys change impact
+   * @apiVersion 1.0.0
+   * @apiGroup Solutions
+   * @apiHeader {String} internal-access-token Internal access token
+   * @apiParamExample {json} Response:
+   * { "message": "Form impact fetched successfully", "status": 200,
+   *   "result": { "childSolutions": 1, "observations": 30, "inProgressSubmissions": 2, "completedSubmissions": 89 } }
+   */
+  async formImpact(req) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const result = await solutionsHelper.formImpact(req.params._id);
+        return resolve({ message: messageConstants.apiResponses.FORM_IMPACT_FETCHED, result });
       } catch (error) {
         return reject({
           status: error.status || httpStatusCode.internal_server_error.status,

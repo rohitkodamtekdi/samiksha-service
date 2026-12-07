@@ -1241,4 +1241,551 @@ module.exports = class QuestionsHelper {
             }
         })
     }
+
+  /**
+   * Forms and Surveys (admin): edit a question on the template. New project copies are built from the template;
+   * a standalone form's shared copy is updated too. Existing project copies and submissions are not changed.
+   * Native collections keep fields outside the schemas.
+   * @method
+   * @name editFormQuestion
+   * @param {String} questionId - template question id.
+   * @param {Object} data - questionText, questionTextSecondary, options, hint,
+   * validation ({ required } only; the other validation rules are kept).
+   * @param {String} updatedBy - admin user id.
+   * @returns {Object} { questionsUpdated, templateCopiesUpdated, childCopiesUpdated }
+   */
+  static async editFormQuestion(questionId, data = {}, updatedBy) {
+    const id = _formObjectId(questionId, 'questionId');
+    const questionsCollection = database.models.questions.collection;
+    const question = await questionsCollection.findOne({ _id: id });
+    if (!question) {
+      throw { status: httpStatusCode.not_found.status, message: messageConstants.apiResponses.QUESTION_NOT_FOUND };
+    }
+
+    const now = new Date();
+    const questionText = [...(question.question || ['', ''])];
+    if (data.questionText !== undefined) questionText[0] = data.questionText;
+    if (data.questionTextSecondary !== undefined) questionText[1] = data.questionTextSecondary;
+
+    const changes = { question: questionText };
+    if (data.hint !== undefined) changes.hint = data.hint;
+    // Only required is set here; the question's other rules (IsNumber, min, max..) stay as they are
+    if (data.validation !== undefined) {
+      if (typeof data.validation?.required !== 'boolean') {
+        throw _formBadRequest(messageConstants.apiResponses.FORM_REQUIRED_NOT_BOOLEAN);
+      }
+      changes.validation = { ...(question.validation || {}), required: data.validation.required };
+    }
+    let removedValues = [];
+    if (data.options !== undefined) {
+      const result = await _formResolveOptions(question, data.options);
+      changes.options = result.options;
+      removedValues = result.removedValues;
+    }
+
+    const questionUpdate = { $set: { ...changes, updatedAt: now } };
+    if (updatedBy) questionUpdate.$set.updatedBy = updatedBy;
+    // Removed values are never given to a new option, so old answers keep their meaning
+    if (removedValues.length) questionUpdate.$addToSet = { removedOptionValues: { $each: removedValues } };
+    const questionsResult = await questionsCollection.updateMany({ externalId: question.externalId }, questionUpdate);
+
+    const { templateIds, childIds } = await _formCriteriaIdsForQuestion(id);
+    const childIdSet = new Set(childIds.map(String));
+    const criteriaQuestionsCollection = database.models.criteriaQuestions.collection;
+    const criteriaQuestions = await criteriaQuestionsCollection
+      .find({ _id: { $in: [...templateIds, ...childIds] } })
+      .toArray();
+
+    const criteriaQuestionsOps = [];
+    let templateCopiesUpdated = 0;
+    let childCopiesUpdated = 0;
+    for (const doc of criteriaQuestions) {
+      let changed = false;
+      for (const evidence of doc.evidences || []) {
+        for (const section of evidence.sections || []) {
+          for (const embedded of section.questions || []) {
+            if (!_formIsCopyOf(embedded, question.externalId)) continue;
+            Object.assign(embedded, changes, { updatedAt: now });
+            changed = true;
+          }
+        }
+      }
+      if (!changed) continue;
+
+      criteriaQuestionsOps.push(_formSetEvidences(doc));
+      if (childIdSet.has(String(doc._id))) childCopiesUpdated++;
+      else templateCopiesUpdated++;
+    }
+    if (criteriaQuestionsOps.length) await criteriaQuestionsCollection.bulkWrite(criteriaQuestionsOps);
+
+    return { questionsUpdated: questionsResult.modifiedCount, templateCopiesUpdated, childCopiesUpdated };
+  }
+
+  /**
+   * Forms and Surveys (admin): duplicate a question into any tab/card of the form — template question, template
+   * criteria and criteriaQuestions, and a standalone form's shared copy. The copy goes right after the "after"
+   * question (default: the original), takes that question's card (page, sectionHeader), gets a new externalId and
+   * " (Copy)". A copy put in another tab drops its show-condition, since its parent question is in a different tab.
+   * @method
+   * @name copyFormQuestion
+   * @param {String} questionId - template question id.
+   * @param {String} criteriaId - template criteria the question belongs to.
+   * @param {String} updatedBy - admin user id.
+   * @param {Object} target - { criteriaId, afterQuestionId } where to put the copy (default: right below the original).
+   * @returns {Object} { _id, externalId, sectionCode, childCopiesUpdated }
+   */
+  static async copyFormQuestion(questionId, criteriaId, updatedBy, target = {}) {
+    const sourceId = _formObjectId(questionId, 'questionId');
+    const sourceCriteriaId = _formObjectId(criteriaId, 'criteriaId');
+    const anchorId = target.afterQuestionId ? _formObjectId(target.afterQuestionId, 'afterQuestionId') : sourceId;
+    const targetCriteriaId = target.criteriaId
+      ? _formObjectId(target.criteriaId, 'targetCriteriaId')
+      : sourceCriteriaId;
+    const questionsCollection = database.models.questions.collection;
+    const criteriaCollection = database.models.criteria.collection;
+    const criteriaQuestionsCollection = database.models.criteriaQuestions.collection;
+    const notFound = (message) => ({ status: httpStatusCode.not_found.status, message });
+    const { apiResponses } = messageConstants;
+
+    const [source, anchor, sourceCriteria, targetCriteria] = await Promise.all([
+      questionsCollection.findOne({ _id: sourceId }),
+      questionsCollection.findOne({ _id: anchorId }),
+      criteriaCollection.findOne({ _id: sourceCriteriaId }),
+      criteriaCollection.findOne({ _id: targetCriteriaId }),
+    ]);
+    if (!source) throw notFound(apiResponses.QUESTION_NOT_FOUND);
+    if (!anchor) throw notFound(apiResponses.FORM_DESTINATION_QUESTION_NOT_FOUND);
+    if (!sourceCriteria || !targetCriteria) throw notFound(apiResponses.CRITERIA_NOT_FOUND);
+
+    const sourceSection = _formSectionCodeOf(sourceCriteria.evidences, sourceId);
+    if (!sourceSection) throw _formBadRequest(apiResponses.FORM_QUESTION_NOT_IN_CRITERIA);
+    const targetEvidences = targetCriteria.evidences || [];
+    const targetSection = _formSectionCodeOf(targetEvidences, anchorId);
+    if (!targetSection) throw _formBadRequest(apiResponses.FORM_DESTINATION_NOT_IN_CRITERIA);
+    const isOtherTab = sourceSection !== targetSection;
+
+    const newId = new ObjectId();
+    _formInsertIdAfter(targetEvidences, anchorId, newId);
+
+    const now = new Date();
+    const newExternalId = `${source.externalId}${messageConstants.common.FORM_QUESTION_COPY_EXTERNAL_ID}${Date.now()}`;
+    const questionText = [...(source.question || ['', ''])];
+    questionText[0] = `${questionText[0] || ''}${messageConstants.common.FORM_QUESTION_COPY_SUFFIX}`;
+    const copyFields = {
+      question: questionText,
+      children: [],
+      page: anchor.page,
+      sectionHeader: anchor.sectionHeader,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (updatedBy) copyFields.updatedBy = updatedBy;
+    const buildCopy = (base, _id, externalId, keepCondition) => {
+      const copy = { ...base, ...copyFields, _id, externalId };
+      if (!keepCondition) delete copy.visibleIf;
+      return copy;
+    };
+
+    const { _id, ...sourceFields } = source;
+    const newQuestion = buildCopy(sourceFields, newId, newExternalId, !isOtherTab);
+    await questionsCollection.insertOne(newQuestion);
+    const criteriaOps = [_formSetEvidences({ _id: targetCriteriaId, evidences: targetEvidences })];
+    const criteriaQuestionsOps = [];
+
+    // A dependent question's parent should also show the copy (only in the same tab, where the condition is kept)
+    if (!isOtherTab) {
+      const parents = await questionsCollection
+        .find({ children: { $in: [source._id, String(source._id), source.externalId] } })
+        .toArray();
+      const parentOps = parents.map((parent) => {
+        const ref = parent.children.find((child) => _formIsSameRef(child, source));
+        return {
+          updateOne: {
+            filter: { _id: parent._id },
+            update: { $push: { children: _formChildRefForCopy(ref, source, newQuestion) } },
+          },
+        };
+      });
+      if (parentOps.length) await questionsCollection.bulkWrite(parentOps);
+    }
+
+    // Only the shared copy of a standalone form; project copies are left as they are. Child copies keep their "-<timestamp>" suffix.
+    const childCriteriaIds = await _formSharedChildCriteriaIds([targetCriteriaId]);
+    const [templateCq, childCriteria, childCqs] = await Promise.all([
+      criteriaQuestionsCollection.findOne({ _id: targetCriteriaId }),
+      childCriteriaIds.length ? criteriaCollection.find({ _id: { $in: childCriteriaIds } }).toArray() : [],
+      childCriteriaIds.length ? criteriaQuestionsCollection.find({ _id: { $in: childCriteriaIds } }).toArray() : [],
+    ]);
+
+    if (
+      templateCq &&
+      _formInsertEmbeddedAfter(templateCq.evidences, (q) => q.externalId === anchor.externalId, newQuestion)
+    ) {
+      if (!isOtherTab) _formAddCopyToParents(templateCq.evidences, source, newQuestion);
+      criteriaQuestionsOps.push(_formSetEvidences(templateCq));
+    }
+
+    const childCqById = new Map(childCqs.map((doc) => [String(doc._id), doc]));
+    let childCopiesUpdated = 0;
+    for (const child of childCriteria) {
+      const childCq = childCqById.get(String(child._id));
+      if (!childCq) continue;
+
+      const childAnchor = _formFindEmbedded(childCq.evidences, (q) => _formIsCopyOf(q, anchor.externalId));
+      if (!childAnchor) continue;
+      const childSource = _formFindEmbedded(childCq.evidences, (q) => _formIsCopyOf(q, source.externalId));
+      const suffix = (childAnchor.externalId || '').slice(anchor.externalId.length);
+      // Without the source in this child copy, its condition ids are unknown here, so the condition is dropped
+      const childCopy = buildCopy(
+        childSource || sourceFields,
+        new ObjectId(),
+        newExternalId + suffix,
+        !isOtherTab && !!childSource
+      );
+
+      _formInsertEmbeddedAfter(childCq.evidences, (q) => q === childAnchor, childCopy);
+      if (!isOtherTab && childSource) _formAddCopyToParents(childCq.evidences, childSource, childCopy);
+      criteriaQuestionsOps.push(_formSetEvidences(childCq));
+
+      if (_formInsertIdAfter(child.evidences || [], childAnchor._id, childCopy._id)) {
+        criteriaOps.push(_formSetEvidences(child));
+      }
+      childCopiesUpdated++;
+    }
+
+    await criteriaCollection.bulkWrite(criteriaOps);
+    if (criteriaQuestionsOps.length) await criteriaQuestionsCollection.bulkWrite(criteriaQuestionsOps);
+
+    return { _id: newId, externalId: newExternalId, sectionCode: targetSection, childCopiesUpdated };
+  }
+
+  /**
+   * Forms and Surveys (admin): new order for some questions of one tab (a card). The questions take the same
+   * places they had in the tab, in the given order, so questions of other cards do not move. Applied to the
+   * template criteria and criteriaQuestions, and a standalone form's shared copy (project copies are left as they are).
+   * @method
+   * @name reorderFormQuestions
+   * @param {String} criteriaId - template criteria holding the questions.
+   * @param {Array} questionIds - template question ids in the new order.
+   * @param {String} updatedBy - admin user id.
+   * @returns {Object} { sectionCode, childCopiesUpdated }
+   */
+  static async reorderFormQuestions(criteriaId, questionIds, updatedBy) {
+    const templateCriteriaId = _formObjectId(criteriaId, 'criteriaId');
+    const { apiResponses } = messageConstants;
+    if (!Array.isArray(questionIds) || questionIds.length < 2) {
+      throw _formBadRequest(apiResponses.FORM_REORDER_MIN_QUESTIONS);
+    }
+    const ids = questionIds.map((id) => _formObjectId(id, 'questionId'));
+    if (new Set(ids.map(String)).size !== ids.length) throw _formBadRequest(apiResponses.FORM_DUPLICATE_QUESTION_IDS);
+
+    const criteriaCollection = database.models.criteria.collection;
+    const criteriaQuestionsCollection = database.models.criteriaQuestions.collection;
+    const criteria = await criteriaCollection.findOne({
+      _id: templateCriteriaId,
+      parentCriteriaId: { $exists: false },
+    });
+    if (!criteria) throw { status: httpStatusCode.not_found.status, message: apiResponses.CRITERIA_NOT_FOUND };
+
+    const sectionCode = _formSectionCodeOf(criteria.evidences, ids[0]);
+    const section = _formSection(criteria.evidences, sectionCode);
+    const isSameId = (id) => (item) => String(item) === String(id);
+    if (!section || !_formReorderInPlace(section.questions, ids.map(isSameId))) {
+      throw _formBadRequest(apiResponses.FORM_QUESTIONS_NOT_IN_SAME_TAB);
+    }
+    const criteriaSet = { evidences: criteria.evidences, updatedAt: new Date() };
+    if (updatedBy) criteriaSet.updatedBy = updatedBy;
+    const criteriaOps = [{ updateOne: { filter: { _id: templateCriteriaId }, update: { $set: criteriaSet } } }];
+    const criteriaQuestionsOps = [];
+
+    const childCriteriaIds = await _formSharedChildCriteriaIds([templateCriteriaId]);
+    const [questions, templateCq, childCriteria, childCqs] = await Promise.all([
+      database.models.questions.collection.find({ _id: { $in: ids } }, { projection: { externalId: 1 } }).toArray(),
+      criteriaQuestionsCollection.findOne({ _id: templateCriteriaId }),
+      childCriteriaIds.length ? criteriaCollection.find({ _id: { $in: childCriteriaIds } }).toArray() : [],
+      childCriteriaIds.length ? criteriaQuestionsCollection.find({ _id: { $in: childCriteriaIds } }).toArray() : [],
+    ]);
+    const externalIdById = new Map(questions.map((question) => [String(question._id), question.externalId]));
+    const externalIds = ids.map((id) => externalIdById.get(String(id)));
+
+    const templateCqSection = templateCq && _formSection(templateCq.evidences, sectionCode);
+    if (
+      templateCqSection &&
+      _formReorderInPlace(
+        templateCqSection.questions,
+        externalIds.map((e) => (q) => q.externalId === e)
+      )
+    ) {
+      criteriaQuestionsOps.push(_formSetEvidences(templateCq));
+    }
+
+    const childCqById = new Map(childCqs.map((doc) => [String(doc._id), doc]));
+    let childCopiesUpdated = 0;
+    for (const child of childCriteria) {
+      const childCq = childCqById.get(String(child._id));
+      const childCqSection = childCq && _formSection(childCq.evidences, sectionCode);
+      if (!childCqSection) continue;
+      const embedded = externalIds.map((e) => (childCqSection.questions || []).find((q) => _formIsCopyOf(q, e)));
+      if (embedded.some((q) => !q)) continue;
+
+      _formReorderInPlace(
+        childCqSection.questions,
+        embedded.map((q) => (item) => item === q)
+      );
+      criteriaQuestionsOps.push(_formSetEvidences(childCq));
+      const childSection = _formSection(child.evidences, sectionCode);
+      if (
+        childSection &&
+        _formReorderInPlace(
+          childSection.questions,
+          embedded.map((q) => isSameId(q._id))
+        )
+      ) {
+        criteriaOps.push(_formSetEvidences(child));
+      }
+      childCopiesUpdated++;
+    }
+
+    await criteriaCollection.bulkWrite(criteriaOps);
+    if (criteriaQuestionsOps.length) await criteriaQuestionsCollection.bulkWrite(criteriaQuestionsOps);
+
+    return { sectionCode, childCopiesUpdated };
+  }
 };
+
+function _formBadRequest(message) {
+  return { status: httpStatusCode.bad_request.status, message };
+}
+
+/** bulkWrite op that saves a criteria / criteriaQuestions document's evidences */
+function _formSetEvidences(doc) {
+  return { updateOne: { filter: { _id: doc._id }, update: { $set: { evidences: doc.evidences } } } };
+}
+
+function _formObjectId(id, label) {
+  if (!gen.utils.isValidMongoId(String(id))) {
+    throw _formBadRequest(`${messageConstants.apiResponses.FORM_INVALID_ID} ${label}`);
+  }
+  return new ObjectId(String(id));
+}
+
+// Child solutions keep their own copy of each question with externalId "<templateExternalId>-<timestamp>"
+function _formIsCopyOf(question, externalId) {
+  return question.externalId === externalId || (question.externalId || '').startsWith(`${externalId}-`);
+}
+
+function _formIsSameRef(ref, question) {
+  return String(ref) === String(question._id) || String(ref) === question.externalId;
+}
+
+/** children[] entry for a copy, in the same form the parent stores for the source (ObjectId, string or externalId) */
+function _formChildRefForCopy(existingRef, source, copy) {
+  if (String(existingRef) === source.externalId) return copy.externalId;
+  return typeof existingRef === 'string' ? String(copy._id) : copy._id;
+}
+
+/** Insert newId right after sourceId inside criteria.evidences[].sections[].questions (a list of ids) */
+function _formInsertIdAfter(evidences, sourceId, newId) {
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      const ids = section.questions || [];
+      const index = ids.findIndex((id) => String(id) === String(sourceId));
+      if (index >= 0) {
+        ids.splice(index + 1, 0, newId);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Code (S1, S2..) of the section (tab) whose question id list has this id */
+function _formSectionCodeOf(evidences, questionId) {
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      if ((section.questions || []).some((id) => String(id) === String(questionId))) return section.code;
+    }
+  }
+  return null;
+}
+
+function _formSection(evidences, sectionCode) {
+  for (const evidence of evidences || []) {
+    const section = (evidence.sections || []).find((item) => item.code === sectionCode);
+    if (section) return section;
+  }
+  return null;
+}
+
+/**
+ * Puts the items matched by `matchers` (one per item, in the wanted order) back into the places they had in `list`.
+ * Returns false (and leaves the list as it is) when an item is not found.
+ */
+function _formReorderInPlace(list, matchers) {
+  if (!Array.isArray(list)) return false;
+  const used = new Set();
+  const indexes = [];
+  for (const matches of matchers) {
+    const index = list.findIndex((item, i) => !used.has(i) && matches(item));
+    if (index < 0) return false;
+    used.add(index);
+    indexes.push(index);
+  }
+  const items = indexes.map((index) => list[index]);
+  [...indexes].sort((a, b) => a - b).forEach((index, i) => (list[index] = items[i]));
+  return true;
+}
+
+function _formFindEmbedded(evidences, predicate) {
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      const found = (section.questions || []).find(predicate);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/** Put a copy right after the matched embedded question; returns the matched question */
+function _formInsertEmbeddedAfter(evidences, isAnchor, copy) {
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      const questions = section.questions || [];
+      const index = questions.findIndex(isAnchor);
+      if (index < 0) continue;
+      questions.splice(index + 1, 0, copy);
+      return questions[index];
+    }
+  }
+  return null;
+}
+
+/** Add the copy to children[] of every embedded question that has the source as a child */
+function _formAddCopyToParents(evidences, source, copy) {
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      for (const parent of section.questions || []) {
+        if (!Array.isArray(parent.children)) continue;
+        const ref = parent.children.find((child) => _formIsSameRef(child, source));
+        if (ref !== undefined) parent.children.push(_formChildRefForCopy(ref, source, copy));
+      }
+    }
+  }
+}
+
+/**
+ * Validates an edited options list: existing options keep their value (labels can change), options without a
+ * value are new and get the next free value (e.g. R8), and an option another question's condition uses cannot be removed.
+ */
+async function _formResolveOptions(question, options) {
+  const { apiResponses } = messageConstants;
+  if (!Array.isArray(options) || !options.length) throw _formBadRequest(apiResponses.FORM_OPTION_REQUIRED);
+
+  const current = question.options || [];
+  const currentByValue = new Map(current.map((option) => [String(option.value), option]));
+  const seen = new Set();
+  for (const option of options) {
+    if (!option || typeof option.label !== 'string' || !option.label.trim()) {
+      throw _formBadRequest(apiResponses.FORM_OPTION_LABEL_REQUIRED);
+    }
+    const value = option.value === undefined || option.value === null ? '' : String(option.value);
+    if (!value) continue;
+    if (!currentByValue.has(value)) throw _formBadRequest(`${apiResponses.FORM_UNKNOWN_OPTION_VALUE} ${value}`);
+    if (seen.has(value)) throw _formBadRequest(`${apiResponses.FORM_DUPLICATE_OPTION_VALUE} ${value}`);
+    seen.add(value);
+  }
+
+  const removedValues = current.map((option) => String(option.value)).filter((value) => !seen.has(value));
+  if (removedValues.length) {
+    const dependents = await database.models.questions.collection
+      .find(
+        { 'visibleIf._id': { $in: [question.externalId, question._id, String(question._id)] } },
+        { projection: { question: 1, visibleIf: 1 } }
+      )
+      .toArray();
+    for (const dependent of dependents) {
+      const conditions = Array.isArray(dependent.visibleIf) ? dependent.visibleIf : [dependent.visibleIf];
+      const used = conditions
+        .flatMap((condition) => (Array.isArray(condition?.value) ? condition.value : [condition?.value]))
+        .map(String)
+        .find((value) => removedValues.includes(value));
+      if (used) {
+        throw _formBadRequest(`${used} ${apiResponses.FORM_OPTION_IN_USE} "${(dependent.question || [])[0] || ''}"`);
+      }
+    }
+  }
+
+  // Next value continues the existing pattern (R1..R7 -> R8), skipping every value used before
+  const used = [...current.map((option) => String(option.value)), ...(question.removedOptionValues || []).map(String)];
+  const prefix = (used.find((value) => /^[A-Za-z]*\d+$/.test(value)) || 'R').replace(/\d+$/, '');
+  let next = used.reduce((max, value) => {
+    const match = value.match(/^[A-Za-z]*(\d+)$/);
+    return match ? Math.max(max, Number(match[1])) : max;
+  }, 0);
+
+  const resolved = options.map((option) => {
+    const label = option.label.trim();
+    const value = option.value === undefined || option.value === null ? '' : String(option.value);
+    if (value) return { ...currentByValue.get(value), label };
+    next += 1;
+    return { value: `${prefix}${next}`, label };
+  });
+  return { options: resolved, removedValues };
+}
+
+/** Template criteria holding the question, and the child criteria that must get the change too */
+async function _formCriteriaIdsForQuestion(questionId) {
+  const templateCriteria = await database.models.criteria.collection
+    .find(
+      {
+        parentCriteriaId: { $exists: false },
+        'evidences.sections.questions': { $in: [questionId, String(questionId)] },
+      },
+      { projection: { _id: 1 } }
+    )
+    .toArray();
+  const templateIds = templateCriteria.map((criteria) => criteria._id);
+
+  return { templateIds, childIds: await _formSharedChildCriteriaIds(templateIds) };
+}
+
+/**
+ * Child criteria to keep in sync with the template. Project forms get a new child copy for every new project
+ * (built from the template), so their existing copies are left as they are. Standalone forms have one shared
+ * child copy that is never rebuilt, so it is updated with the template.
+ */
+async function _formSharedChildCriteriaIds(templateCriteriaIds) {
+  if (!templateCriteriaIds.length) return [];
+  const solutionsCollection = database.models.solutions.collection;
+
+  const templates = await solutionsCollection
+    .find(
+      { parentSolutionId: { $exists: false }, 'themes.criteria.criteriaId': { $in: templateCriteriaIds } },
+      { projection: { _id: 1, referenceFrom: 1 } }
+    )
+    .toArray();
+  const standaloneIds = templates
+    .filter((solution) => solution.referenceFrom !== messageConstants.common.PROJECT)
+    .map((solution) => solution._id);
+  if (!standaloneIds.length) return [];
+
+  const children = await solutionsCollection
+    .find({ parentSolutionId: { $in: standaloneIds } }, { projection: { themes: 1 } })
+    .toArray();
+  const childCriteriaIds = [];
+  const walk = (themes) =>
+    (themes || []).forEach((theme) => {
+      (theme.criteria || []).forEach((criteria) => criteria.criteriaId && childCriteriaIds.push(criteria.criteriaId));
+      walk(theme.children);
+    });
+  children.forEach((child) => walk(child.themes));
+  if (!childCriteriaIds.length) return [];
+
+  const childCriteria = await database.models.criteria.collection
+    .find(
+      { _id: { $in: childCriteriaIds }, parentCriteriaId: { $in: templateCriteriaIds } },
+      { projection: { _id: 1 } }
+    )
+    .toArray();
+  return childCriteria.map((criteria) => criteria._id);
+}

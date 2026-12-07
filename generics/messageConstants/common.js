@@ -67,6 +67,8 @@ module.exports = {
   VERSION_1: 'v1',
   VERSION_2: 'v2',
   PROJECT: 'project',
+  FORM_QUESTION_COPY_SUFFIX: ' (Copy)',
+  FORM_QUESTION_COPY_EXTERNAL_ID: '_COPY_',
   IMPROVEMENT_PROJECT: 'improvementProject',
   SCHOOL: 'school',
   DEFAULT_PAGE_NO: 1,

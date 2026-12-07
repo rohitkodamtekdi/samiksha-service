@@ -810,4 +810,93 @@ module.exports = class Questions extends Abstract {
       }
     });
   }
+
+  /**
+   * @api {post} /survey/v1/questions/edit/:questionId Forms and Surveys: edit a question
+   * Updates the template question (new project copies are built from it) and a standalone form's shared copy.
+   * Existing project copies and submissions are not changed.
+   * @apiVersion 1.0.0
+   * @apiGroup Questions
+   * @apiHeader {String} internal-access-token Internal access token
+   * @apiParamExample {json} Request-Body:
+   * { "questionText": "Date", "questionTextSecondary": "", "options": [{ "value": "R1", "label": "Cash" }],
+   *   "hint": "", "validation": { "required": true }, "updatedBy": "<admin user id>" }
+   * @apiParamExample {json} Response:
+   * { "message": "Question updated successfully", "status": 200,
+   *   "result": { "questionsUpdated": 1, "templateCopiesUpdated": 1, "childCopiesUpdated": 1 } }
+   */
+  async edit(req) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const result = await questionsHelper.editFormQuestion(req.params._id, req.body, req.body.updatedBy);
+        return resolve({ message: messageConstants.apiResponses.FORM_QUESTION_UPDATED, result });
+      } catch (error) {
+        return reject({
+          status: error.status || httpStatusCode.internal_server_error.status,
+          message: error.message || httpStatusCode.internal_server_error.message,
+          errorObject: error,
+        });
+      }
+    });
+  }
+
+  /**
+   * @api {post} /survey/v1/questions/copy/:questionId Forms and Surveys: duplicate a question
+   * Adds a copy right below the original, or after afterQuestionId in targetCriteriaId (another tab/card).
+   * @apiVersion 1.0.0
+   * @apiGroup Questions
+   * @apiHeader {String} internal-access-token Internal access token
+   * @apiParamExample {json} Request-Body:
+   * { "criteriaId": "<template criteria id>", "targetCriteriaId": "<optional>", "afterQuestionId": "<optional>", "updatedBy": "<admin user id>" }
+   * @apiParamExample {json} Response:
+   * { "message": "Question duplicated successfully", "status": 200,
+   *   "result": { "_id": "...", "externalId": "Q4_..._COPY_1764833...", "sectionCode": "S1", "childCopiesUpdated": 1 } }
+   */
+  async copy(req) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const result = await questionsHelper.copyFormQuestion(req.params._id, req.body.criteriaId, req.body.updatedBy, {
+          criteriaId: req.body.targetCriteriaId,
+          afterQuestionId: req.body.afterQuestionId,
+        });
+        return resolve({ message: messageConstants.apiResponses.FORM_QUESTION_DUPLICATED, result });
+      } catch (error) {
+        return reject({
+          status: error.status || httpStatusCode.internal_server_error.status,
+          message: error.message || httpStatusCode.internal_server_error.message,
+          errorObject: error,
+        });
+      }
+    });
+  }
+
+  /**
+   * @api {post} /survey/v1/questions/reorder/:criteriaId Forms and Surveys: reorder questions of a card
+   * The questions keep the places they had in the tab, in the new order.
+   * @apiVersion 1.0.0
+   * @apiGroup Questions
+   * @apiHeader {String} internal-access-token Internal access token
+   * @apiParamExample {json} Request-Body:
+   * { "questionIds": ["<template question id>", "..."], "updatedBy": "<admin user id>" }
+   * @apiParamExample {json} Response:
+   * { "message": "Questions reordered successfully", "status": 200, "result": { "sectionCode": "S1", "childCopiesUpdated": 1 } }
+   */
+  async reorder(req) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const result = await questionsHelper.reorderFormQuestions(
+          req.params._id,
+          req.body.questionIds,
+          req.body.updatedBy
+        );
+        return resolve({ message: messageConstants.apiResponses.FORM_QUESTIONS_REORDERED, result });
+      } catch (error) {
+        return reject({
+          status: error.status || httpStatusCode.internal_server_error.status,
+          message: error.message || httpStatusCode.internal_server_error.message,
+          errorObject: error,
+        });
+      }
+    });
+  }
 };
