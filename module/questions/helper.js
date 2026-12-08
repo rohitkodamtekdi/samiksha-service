@@ -1287,7 +1287,10 @@ module.exports = class QuestionsHelper {
     if (updatedBy) questionUpdate.$set.updatedBy = updatedBy;
     // Removed values are never given to a new option, so old answers keep their meaning
     if (removedValues.length) questionUpdate.$addToSet = { removedOptionValues: { $each: removedValues } };
-    const questionsResult = await questionsCollection.updateMany({ externalId: question.externalId }, questionUpdate);
+    const templateQuestions = await questionsCollection
+      .find({ externalId: question.externalId }, { projection: { _id: 1 } })
+      .toArray();
+    const questionIds = templateQuestions.map((doc) => doc._id);
 
     const { templateIds, childIds } = await _formCriteriaIdsForQuestion(id);
     const childIdSet = new Set(childIds.map(String));
@@ -1300,12 +1303,15 @@ module.exports = class QuestionsHelper {
     let templateCopiesUpdated = 0;
     let childCopiesUpdated = 0;
     for (const doc of criteriaQuestions) {
+      const isChild = childIdSet.has(String(doc._id));
       let changed = false;
       for (const evidence of doc.evidences || []) {
         for (const section of evidence.sections || []) {
           for (const embedded of section.questions || []) {
             if (!_formIsCopyOf(embedded, question.externalId)) continue;
             Object.assign(embedded, changes, { updatedAt: now });
+            // The shared copy also has its own questions document (same _id), which reports read
+            if (isChild && embedded._id) questionIds.push(embedded._id);
             changed = true;
           }
         }
@@ -1313,10 +1319,19 @@ module.exports = class QuestionsHelper {
       if (!changed) continue;
 
       criteriaQuestionsOps.push(_formSetEvidences(doc));
-      if (childIdSet.has(String(doc._id))) childCopiesUpdated++;
+      if (isChild) childCopiesUpdated++;
       else templateCopiesUpdated++;
     }
-    if (criteriaQuestionsOps.length) await criteriaQuestionsCollection.bulkWrite(criteriaQuestionsOps);
+
+    const [questionsResult] = await _formRunWrites([
+      _formWrite(
+        questionsCollection,
+        [{ updateMany: { filter: { _id: { $in: questionIds } }, update: questionUpdate } }],
+        FORM_QUESTION_FIELDS,
+        questionIds
+      ),
+      _formWrite(criteriaQuestionsCollection, criteriaQuestionsOps, FORM_EVIDENCE_FIELDS),
+    ]);
 
     return { questionsUpdated: questionsResult.modifiedCount, templateCopiesUpdated, childCopiesUpdated };
   }
@@ -1388,25 +1403,22 @@ module.exports = class QuestionsHelper {
 
     const { _id, ...sourceFields } = source;
     const newQuestion = buildCopy(sourceFields, newId, newExternalId, !isOtherTab);
-    await questionsCollection.insertOne(newQuestion);
+    const newQuestions = [newQuestion];
     const criteriaOps = [_formSetEvidences({ _id: targetCriteriaId, evidences: targetEvidences })];
     const criteriaQuestionsOps = [];
+    const parentOps = [];
+    const pushToParent = ({ _id: parentId, childRef }) =>
+      parentOps.push({ updateOne: { filter: { _id: parentId }, update: { $push: { children: childRef } } } });
 
     // A dependent question's parent should also show the copy (only in the same tab, where the condition is kept)
     if (!isOtherTab) {
       const parents = await questionsCollection
         .find({ children: { $in: [source._id, String(source._id), source.externalId] } })
         .toArray();
-      const parentOps = parents.map((parent) => {
+      parents.forEach((parent) => {
         const ref = parent.children.find((child) => _formIsSameRef(child, source));
-        return {
-          updateOne: {
-            filter: { _id: parent._id },
-            update: { $push: { children: _formChildRefForCopy(ref, source, newQuestion) } },
-          },
-        };
+        pushToParent({ _id: parent._id, childRef: _formChildRefForCopy(ref, source, newQuestion) });
       });
-      if (parentOps.length) await questionsCollection.bulkWrite(parentOps);
     }
 
     // Only the shared copy of a standalone form; project copies are left as they are. Child copies keep their "-<timestamp>" suffix.
@@ -1444,7 +1456,11 @@ module.exports = class QuestionsHelper {
       );
 
       _formInsertEmbeddedAfter(childCq.evidences, (q) => q === childAnchor, childCopy);
-      if (!isOtherTab && childSource) _formAddCopyToParents(childCq.evidences, childSource, childCopy);
+      // The shared copy keeps its own questions documents (reports read them), so the copy and its parents get one too
+      newQuestions.push(childCopy);
+      if (!isOtherTab && childSource) {
+        _formAddCopyToParents(childCq.evidences, childSource, childCopy).forEach(pushToParent);
+      }
       criteriaQuestionsOps.push(_formSetEvidences(childCq));
 
       if (_formInsertIdAfter(child.evidences || [], childAnchor._id, childCopy._id)) {
@@ -1453,8 +1469,13 @@ module.exports = class QuestionsHelper {
       childCopiesUpdated++;
     }
 
-    await criteriaCollection.bulkWrite(criteriaOps);
-    if (criteriaQuestionsOps.length) await criteriaQuestionsCollection.bulkWrite(criteriaQuestionsOps);
+    // New question documents first: if a later write fails they are removed again
+    await _formRunWrites([
+      _formInsert(questionsCollection, newQuestions),
+      _formWrite(questionsCollection, parentOps, ['children']),
+      _formWrite(criteriaCollection, criteriaOps, FORM_EVIDENCE_FIELDS),
+      _formWrite(criteriaQuestionsCollection, criteriaQuestionsOps, FORM_EVIDENCE_FIELDS),
+    ]);
 
     return { _id: newId, externalId: newExternalId, sectionCode: targetSection, childCopiesUpdated };
   }
@@ -1546,12 +1567,98 @@ module.exports = class QuestionsHelper {
       childCopiesUpdated++;
     }
 
-    await criteriaCollection.bulkWrite(criteriaOps);
-    if (criteriaQuestionsOps.length) await criteriaQuestionsCollection.bulkWrite(criteriaQuestionsOps);
+    await _formRunWrites([
+      _formWrite(criteriaCollection, criteriaOps, [...FORM_EVIDENCE_FIELDS, 'updatedAt', 'updatedBy']),
+      _formWrite(criteriaQuestionsCollection, criteriaQuestionsOps, FORM_EVIDENCE_FIELDS),
+    ]);
 
     return { sectionCode, childCopiesUpdated };
   }
 };
+
+// Fields saved before a Forms and Surveys write, to put back if a later write fails
+const FORM_EVIDENCE_FIELDS = ['evidences'];
+const FORM_QUESTION_FIELDS = [
+  'question',
+  'options',
+  'hint',
+  'validation',
+  'removedOptionValues',
+  'updatedAt',
+  'updatedBy',
+];
+
+/**
+ * Runs the writes one after another. Transactions need a replica set, which samiksha's MongoDB may not be, so
+ * instead: when a write fails, the writes already made (and the failed one, which may be half done) are undone in reverse order
+ * and the error is thrown. A failed undo is logged.
+ */
+async function _formRunWrites(writes) {
+  const started = [];
+  const results = [];
+  try {
+    for (const write of writes) {
+      if (!write) {
+        results.push(null);
+        continue;
+      }
+      started.push(write);
+      results.push(await write.run());
+    }
+  } catch (error) {
+    for (const write of started.reverse()) {
+      try {
+        await write.undo();
+      } catch (undoError) {
+        log.error(`Forms and Surveys: undo after a failed write also failed: ${undoError.message}`);
+      }
+    }
+    throw error;
+  }
+  return results;
+}
+
+/** A bulkWrite that first saves `fields` of the documents it changes (`ids`, by default the updateOne filters) */
+function _formWrite(collection, ops, fields, ids = ops.map((op) => op.updateOne.filter._id)) {
+  if (!ops.length) return null;
+  let restoreOps = [];
+  return {
+    run: async () => {
+      restoreOps = await _formSnapshot(collection, ids, fields);
+      return collection.bulkWrite(ops);
+    },
+    undo: async () => {
+      if (restoreOps.length) await collection.bulkWrite(restoreOps);
+    },
+  };
+}
+
+function _formInsert(collection, docs) {
+  if (!docs.length) return null;
+  return {
+    run: () => collection.insertMany(docs),
+    undo: () => collection.deleteMany({ _id: { $in: docs.map((doc) => doc._id) } }),
+  };
+}
+
+/** updateOne ops that put `fields` back to their current values (a missing field is unset again) */
+async function _formSnapshot(collection, ids, fields) {
+  if (!ids.length) return [];
+  const projection = Object.fromEntries(fields.map((field) => [field, 1]));
+  const docs = await collection.find({ _id: { $in: ids } }, { projection }).toArray();
+  return docs.map((doc) => {
+    const $set = {};
+    const $unset = {};
+    fields.forEach((field) => {
+      if (doc[field] === undefined) $unset[field] = '';
+      else $set[field] = doc[field];
+    });
+    const update = {};
+    if (Object.keys($set).length) update.$set = $set;
+    if (Object.keys($unset).length) update.$unset = $unset;
+    return { updateOne: { filter: { _id: doc._id }, update } };
+  });
+}
 
 function _formBadRequest(message) {
   return { status: httpStatusCode.bad_request.status, message };
@@ -1662,15 +1769,20 @@ function _formInsertEmbeddedAfter(evidences, isAnchor, copy) {
 
 /** Add the copy to children[] of every embedded question that has the source as a child */
 function _formAddCopyToParents(evidences, source, copy) {
+  const updatedParents = [];
   for (const evidence of evidences || []) {
     for (const section of evidence.sections || []) {
       for (const parent of section.questions || []) {
         if (!Array.isArray(parent.children)) continue;
         const ref = parent.children.find((child) => _formIsSameRef(child, source));
-        if (ref !== undefined) parent.children.push(_formChildRefForCopy(ref, source, copy));
+        if (ref === undefined) continue;
+        const childRef = _formChildRefForCopy(ref, source, copy);
+        parent.children.push(childRef);
+        updatedParents.push({ _id: parent._id, childRef });
       }
     }
   }
+  return updatedParents;
 }
 
 /**
